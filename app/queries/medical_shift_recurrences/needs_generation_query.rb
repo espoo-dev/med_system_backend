@@ -1,6 +1,9 @@
 # frozen_string_literal: true
 
 module MedicalShiftRecurrences
+  # last_generated_until means "every occurrence up to this date was handled"
+  # (see MedicalShiftRecurrences::GenerateShifts), not "date of the last
+  # generated shift".
   class NeedsGenerationQuery < ApplicationQuery
     attr_reader :target_date, :relation
 

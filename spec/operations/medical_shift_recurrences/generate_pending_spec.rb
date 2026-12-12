@@ -105,6 +105,21 @@ RSpec.describe MedicalShiftRecurrences::GeneratePending, type: :operation do
         expect(recurrence_with_old_generation.reload.last_generated_until).to eq(target_date)
       end
 
+      it "copies the recurrence color to the generated shifts" do
+        recurrence_without_generation.update!(color: "#ff5733")
+
+        _result = described_class.result
+
+        expect(recurrence_without_generation.reload.medical_shifts.pluck(:color).uniq).to eq(["#ff5733"])
+      end
+
+      it "generates shifts only on the recurrence day_of_week" do
+        _result = described_class.result
+
+        expect(recurrence_with_old_generation.reload.medical_shifts.map { |shift| shift.start_date.wday }.uniq)
+          .to eq([3])
+      end
+
       it "returns empty errors array when all succeed" do
         result = described_class.result
 
@@ -146,7 +161,7 @@ RSpec.describe MedicalShiftRecurrences::GeneratePending, type: :operation do
       end
 
       before do
-        allow(MedicalShifts::Create).to receive(:call)
+        allow(MedicalShifts::Create).to receive(:result)
           .and_raise(StandardError.new("Database connection failed"))
       end
 
@@ -162,6 +177,41 @@ RSpec.describe MedicalShiftRecurrences::GeneratePending, type: :operation do
         expect(result.errors).not_to be_empty
         expect(result.errors.first[:recurrence_id]).to eq(recurrence.id)
         expect(result.errors.first[:error]).to include("Database connection failed")
+      end
+    end
+
+    context "when a shift cannot be created" do
+      let!(:recurrence) do
+        create(
+          :medical_shift_recurrence,
+          user: user,
+          frequency: "weekly",
+          day_of_week: 4,
+          start_date: Date.new(2026, 9, 1),
+          last_generated_until: nil
+        )
+      end
+
+      # Makes the 09-17 shift fail the model's color validation.
+      before do
+        allow(MedicalShifts::Create).to receive(:result).and_wrap_original do |original, attributes:, user_id:|
+          attributes = attributes.merge(color: "invalid") if attributes[:start_date] == Date.new(2026, 9, 17)
+          original.call(attributes:, user_id:)
+        end
+      end
+
+      it "reports the failed date in errors and still counts the recurrence as processed" do
+        result = described_class.result(target_date: Date.new(2026, 9, 30))
+
+        expect(result.errors).to eq([{ recurrence_id: recurrence.id, error: "Failed to create shift for 2026-09-17" }])
+        expect(result.processed).to eq(1)
+        expect(result.shifts_created).to eq(2)
+      end
+
+      it "leaves last_generated_until on the day before the failed date" do
+        _result = described_class.result(target_date: Date.new(2026, 9, 30))
+
+        expect(recurrence.reload.last_generated_until).to eq(Date.new(2026, 9, 16))
       end
     end
 
