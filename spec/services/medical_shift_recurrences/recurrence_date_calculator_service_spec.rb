@@ -235,6 +235,167 @@ RSpec.describe MedicalShiftRecurrences::RecurrenceDateCalculatorService do
 
         expect(dates).to all(be > recurrence.last_generated_until)
       end
+
+      it "keeps generating on the recurrence day_of_week" do
+        service = described_class.new(recurrence)
+        dates = service.dates_until(3.months.from_now.to_date)
+
+        expect(dates).to all(satisfy { |date| date.wday == 1 })
+      end
+    end
+
+    context "with last_generated_until misaligned with the weekly grid" do
+      # Thursday recurrence whose last_generated_until landed on a Sunday,
+      # as happened when it stored the generation horizon instead of the
+      # last generated date.
+      let(:recurrence) do
+        create(
+          :medical_shift_recurrence,
+          user: user,
+          frequency: "weekly",
+          day_of_week: 4,
+          start_date: Date.new(2026, 9, 1),
+          last_generated_until: Date.new(2026, 11, 1)
+        )
+      end
+
+      it "realigns to the recurrence day_of_week" do
+        dates = described_class.new(recurrence).dates_until(Date.new(2027, 1, 31))
+
+        expect(dates.first).to eq(Date.new(2026, 11, 5))
+        expect(dates).to all(satisfy { |date| date.wday == 4 })
+      end
+
+      it "spaces dates 7 days apart" do
+        dates = described_class.new(recurrence).dates_until(Date.new(2027, 1, 31))
+
+        expect(dates.each_cons(2).map { |date1, date2| date2 - date1 }).to all(eq(7))
+      end
+    end
+
+    context "with last_generated_until misaligned with the biweekly grid" do
+      # First occurrence after start_date is Fri 2026-09-04, so the grid is
+      # 09-04, 09-18, 10-02, 10-16, 10-30, 11-13...
+      let(:recurrence) do
+        create(
+          :medical_shift_recurrence,
+          user: user,
+          frequency: "biweekly",
+          day_of_week: 5,
+          start_date: Date.new(2026, 9, 1),
+          last_generated_until: Date.new(2026, 11, 6)
+        )
+      end
+
+      it "keeps the parity anchored on the first occurrence after start_date" do
+        dates = described_class.new(recurrence).dates_until(Date.new(2027, 1, 31))
+
+        expect(dates.first).to eq(Date.new(2026, 11, 13))
+        expect(dates).to all(satisfy { |date| ((date - Date.new(2026, 9, 4)) % 14).zero? })
+      end
+    end
+
+    context "with a biweekly start_date on the target weekday and misaligned last_generated_until" do
+      # start_date Fri 2026-09-04 is skipped, so the grid is anchored on
+      # 09-18: 09-18, 10-02, 10-16, 10-30, 11-13, 11-27...
+      let(:recurrence) do
+        create(
+          :medical_shift_recurrence,
+          user: user,
+          frequency: "biweekly",
+          day_of_week: 5,
+          start_date: Date.new(2026, 9, 4),
+          last_generated_until: Date.new(2026, 11, 15)
+        )
+      end
+
+      it "keeps the parity anchored on start_date + 14 days" do
+        dates = described_class.new(recurrence).dates_until(Date.new(2027, 1, 31))
+
+        expect(dates.first).to eq(Date.new(2026, 11, 27))
+        expect(dates).to all(satisfy { |date| ((date - Date.new(2026, 9, 18)) % 14).zero? })
+      end
+    end
+
+    context "with monthly day 31 and last_generated_until in a short month" do
+      let(:recurrence) do
+        create(
+          :medical_shift_recurrence,
+          user: user,
+          frequency: "monthly_fixed_day",
+          day_of_week: nil,
+          day_of_month: 31,
+          start_date: Date.new(2026, 1, 1),
+          last_generated_until: Date.new(2026, 2, 28)
+        )
+      end
+
+      it "resumes on the next month that has day 31" do
+        dates = described_class.new(recurrence).dates_until(Date.new(2026, 8, 31))
+
+        expected_dates = [[2026, 3, 31], [2026, 5, 31], [2026, 7, 31], [2026, 8, 31]].map { |ymd| Date.new(*ymd) }
+
+        expect(dates).to eq(expected_dates)
+      end
+    end
+
+    context "with last_generated_until exactly on the weekly grid" do
+      let(:recurrence) do
+        create(
+          :medical_shift_recurrence,
+          user: user,
+          frequency: "weekly",
+          day_of_week: 4,
+          start_date: Date.new(2026, 9, 1),
+          last_generated_until: Date.new(2026, 10, 29)
+        )
+      end
+
+      it "starts on the next occurrence" do
+        dates = described_class.new(recurrence).dates_until(Date.new(2026, 12, 31))
+
+        expect(dates.first).to eq(Date.new(2026, 11, 5))
+      end
+    end
+
+    context "with last_generated_until before the first occurrence" do
+      let(:recurrence) do
+        create(
+          :medical_shift_recurrence,
+          user: user,
+          frequency: "weekly",
+          day_of_week: 4,
+          start_date: Date.new(2026, 9, 1),
+          last_generated_until: Date.new(2026, 8, 1)
+        )
+      end
+
+      it "starts on the first occurrence after start_date" do
+        dates = described_class.new(recurrence).dates_until(Date.new(2026, 12, 31))
+
+        expect(dates.first).to eq(Date.new(2026, 9, 3))
+      end
+    end
+
+    context "with monthly last_generated_until before the target day in the same month" do
+      let(:recurrence) do
+        create(
+          :medical_shift_recurrence,
+          user: user,
+          frequency: "monthly_fixed_day",
+          day_of_week: nil,
+          day_of_month: 20,
+          start_date: Date.new(2026, 1, 1),
+          last_generated_until: Date.new(2026, 3, 10)
+        )
+      end
+
+      it "generates the occurrence in the same month" do
+        dates = described_class.new(recurrence).dates_until(Date.new(2026, 6, 30))
+
+        expect(dates.first).to eq(Date.new(2026, 3, 20))
+        expect(dates).to all(satisfy { |date| date.day == 20 })
+      end
     end
   end
 end

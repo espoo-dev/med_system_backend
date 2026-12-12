@@ -30,29 +30,27 @@ module MedicalShiftRecurrences
     end
 
     def process_recurrence(recurrence)
-      created_ids = generate_shifts_for(recurrence)
-      recurrence.update!(last_generated_until: target_date) if created_ids.any?
+      generation = GenerateShifts.result(medical_shift_recurrence: recurrence, target_date:)
+      created_ids = generation.created_shifts.map(&:id)
 
-      self.processed += 1
-      self.shifts_created += created_ids.count
-      shifts_created_ids.concat(created_ids)
-
+      record_generation(recurrence, created_ids, generation.failed_date)
       log_recurrence_processed(recurrence, created_ids)
     rescue StandardError => e
       log_recurrence_failed(recurrence, e)
       errors << { recurrence_id: recurrence.id, error: e.message }
     end
 
-    def generate_shifts_for(recurrence)
-      dates = MedicalShiftRecurrences::RecurrenceDateCalculatorService.new(recurrence).dates_until(target_date)
+    # A recurrence whose generation stopped at a failed date still counts as
+    # processed (the shifts before that date were created and the next run
+    # resumes from it), and is also reported in errors. A recurrence that
+    # raised is reported in errors only.
+    def record_generation(recurrence, created_ids, failed_date)
+      self.processed += 1
+      self.shifts_created += created_ids.count
+      shifts_created_ids.concat(created_ids)
+      return unless failed_date
 
-      dates.filter_map do |date|
-        result = MedicalShifts::Create.call(
-          attributes: shift_attributes(recurrence, date),
-          user_id: recurrence.user_id
-        )
-        result.medical_shift.id if result.success?
-      end
+      errors << { recurrence_id: recurrence.id, error: "Failed to create shift for #{failed_date}" }
     end
 
     def log_recurrence_processed(recurrence, created_ids)
@@ -68,18 +66,6 @@ module MedicalShiftRecurrences
         "MedicalShiftRecurrences::GeneratePending failed recurrence " \
         "recurrence_id=#{recurrence.id} user_id=#{recurrence.user_id} error=#{error.message}"
       )
-    end
-
-    def shift_attributes(recurrence, date)
-      {
-        start_date: date,
-        start_hour: recurrence.start_hour,
-        workload: recurrence.workload,
-        hospital_name: recurrence.hospital_name,
-        amount_cents: recurrence.amount_cents,
-        medical_shift_recurrence_id: recurrence.id,
-        paid: false
-      }
     end
 
     def log_summary

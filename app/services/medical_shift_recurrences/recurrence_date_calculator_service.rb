@@ -2,6 +2,8 @@
 
 module MedicalShiftRecurrences
   class RecurrenceDateCalculatorService
+    STEP_DAYS = { "weekly" => 7, "biweekly" => 14 }.freeze
+
     def initialize(recurrence)
       @recurrence = recurrence
     end
@@ -25,45 +27,47 @@ module MedicalShiftRecurrences
 
     private
 
+    # Always resumes on the recurrence's own grid (anchored on the first
+    # occurrence after start_date), so a last_generated_until that does not
+    # fall on that grid - e.g. one that stored the generation horizon instead
+    # of the last generated date - can never shift the weekday or the
+    # biweekly parity of the dates that follow.
     def starting_point
-      if @recurrence.last_generated_until.present?
-        next_occurrence(@recurrence.last_generated_until)
-      else
-        first_occurrence_after_start_date
-      end
+      first_occurrence = first_occurrence_after_start_date
+      last_generated = @recurrence.last_generated_until
+
+      return first_occurrence unless first_occurrence && last_generated && last_generated >= first_occurrence
+
+      first_occurrence_after(last_generated, first_occurrence)
     end
 
+    # Walks the grid from its anchor (a few hundred steps at most for
+    # recurrences years old), so every frequency shares next_occurrence.
+    def first_occurrence_after(date, first_occurrence)
+      current = first_occurrence
+      current = next_occurrence(current) while current && current <= date
+      current
+    end
+
+    # This is the anchor of the weekly/biweekly grid (see #starting_point):
+    # changing it shifts the dates - and the biweekly parity - of every
+    # existing recurrence.
     def first_occurrence_after_start_date
-      case @recurrence.frequency
-      when "weekly"
-        find_next_weekly_after(@recurrence.start_date, @recurrence.day_of_week)
-      when "biweekly"
-        find_next_biweekly_after(@recurrence.start_date, @recurrence.day_of_week)
-      when "monthly_fixed_day"
-        find_next_month_day_after(@recurrence.start_date, @recurrence.day_of_month)
-      end
+      start_date = @recurrence.start_date
+      frequency = @recurrence.frequency
+
+      return find_next_month_day_after(start_date, @recurrence.day_of_month) if frequency == "monthly_fixed_day"
+
+      find_next_weekday_after(start_date, @recurrence.day_of_week, STEP_DAYS.fetch(frequency))
     end
 
-    def find_next_weekly_after(from_date, target_wday)
-      # Se from_date já é o dia correto, pula 7 dias
-      return from_date + 7.days if from_date.wday == target_wday
+    # When from_date already is the target weekday it is skipped (the base
+    # shift is created on its own), jumping a full step (7 or 14 days);
+    # otherwise returns the next target weekday.
+    def find_next_weekday_after(from_date, target_wday, step)
+      return from_date + step.days if from_date.wday == target_wday
 
-      # Caso contrário, encontra o próximo dia da semana
-      days_ahead = target_wday - from_date.wday
-      days_ahead += 7 if days_ahead.negative?
-
-      from_date + days_ahead.days
-    end
-
-    def find_next_biweekly_after(from_date, target_wday)
-      # Se from_date já é o dia correto, pula 14 dias (2 semanas)
-      return from_date + 14.days if from_date.wday == target_wday
-
-      # Caso contrário, encontra o próximo dia da semana
-      days_ahead = target_wday - from_date.wday
-      days_ahead += 7 if days_ahead.negative?
-
-      from_date + days_ahead.days
+      from_date + ((target_wday - from_date.wday) % 7).days
     end
 
     def find_next_month_day_after(from_date, target_day)
@@ -80,14 +84,10 @@ module MedicalShiftRecurrences
     end
 
     def next_occurrence(from_date)
-      case @recurrence.frequency
-      when "weekly"
-        from_date + 7.days
-      when "biweekly"
-        from_date + 14.days
-      when "monthly_fixed_day"
-        next_month_with_day(from_date, @recurrence.day_of_month)
-      end
+      frequency = @recurrence.frequency
+      return next_month_with_day(from_date, @recurrence.day_of_month) if frequency == "monthly_fixed_day"
+
+      from_date + STEP_DAYS.fetch(frequency).days
     end
 
     def next_month_with_day(from_date, target_day)
