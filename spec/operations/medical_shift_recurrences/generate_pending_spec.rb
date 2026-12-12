@@ -215,6 +215,91 @@ RSpec.describe MedicalShiftRecurrences::GeneratePending, type: :operation do
       end
     end
 
+    # Regression for shifts landing on the wrong weekday after the first
+    # month: recurrences are created through Create and the job then runs
+    # once a day from September to early March, so run days cross months of
+    # 30, 31 and 28 days (including February into March).
+    #
+    # Comparing with the full grid covers the weekday/biweekly-spacing checks
+    # and also catches gaps. This spec fails on the code before the fix
+    # (990fa48): Thursday shifts turn into Sundays and then Mondays.
+    context "when the job runs daily across month boundaries" do
+      def create_recurrence(attributes)
+        result = MedicalShiftRecurrences::Create.result(attributes: base_attributes.merge(attributes), user_id: user.id)
+        raise "Create failed: #{result.error.inspect}" unless result.success?
+
+        result.medical_shift_recurrence
+      end
+
+      # Independent of the calculator: every step-th day from the first
+      # occurrence up to the horizon.
+      def grid(first_date, step)
+        first_date.step(horizon, step).to_a
+      end
+
+      def shift_dates(recurrence)
+        MedicalShift.where(medical_shift_recurrence_id: recurrence.id).order(:start_date).pluck(:start_date)
+      end
+
+      def at(date, &)
+        travel_to(date.in_time_zone.change(hour: 3), &)
+      end
+
+      let(:first_day) { Date.new(2026, 9, 1) }
+      let(:last_day) { Date.new(2027, 3, 2) }
+      # Generation horizon of the last run (GeneratePending's default
+      # target_date: 2 months ahead).
+      let(:horizon) { last_day + 2.months }
+      let(:base_attributes) do
+        { start_date: first_day,
+          workload: "twelve",
+          start_hour: "19:00",
+          hospital_name: "Hospital Teste",
+          amount_cents: 120_000,
+          color: "#ff5733" }
+      end
+      let!(:recurrences) do
+        at(first_day) do
+          { weekly: create_recurrence(frequency: "weekly", day_of_week: 4),
+            biweekly: create_recurrence(frequency: "biweekly", day_of_week: 5),
+            monthly: create_recurrence(frequency: "monthly_fixed_day", day_of_month: 31) }
+        end
+      end
+
+      before do
+        ((first_day + 1.day)..last_day).each { |day| at(day) { described_class.result } }
+      end
+
+      it "generates every weekly occurrence on the recurrence weekday, without gaps" do
+        expect(shift_dates(recurrences[:weekly])).to eq(grid(first_day.next_occurring(:thursday), 7))
+      end
+
+      it "keeps the biweekly parity anchored on the first occurrence, without gaps" do
+        expect(shift_dates(recurrences[:biweekly])).to eq(grid(first_day.next_occurring(:friday), 14))
+      end
+
+      it "generates the monthly occurrence only on months that have day 31" do
+        months_with_31 = (first_day..horizon).select { |date| date.day == 31 }
+
+        expect(shift_dates(recurrences[:monthly])).to eq(months_with_31)
+      end
+
+      it "never creates two shifts for the same recurrence and date" do
+        duplicates = MedicalShift
+          .where(medical_shift_recurrence_id: recurrences.values.map(&:id))
+          .group(:medical_shift_recurrence_id, :start_date)
+          .having("COUNT(*) > 1")
+          .count
+
+        expect(duplicates).to be_empty
+      end
+
+      it "copies the recurrence color to every generated shift" do
+        expect(MedicalShift.where(medical_shift_recurrence_id: recurrences.values.map(&:id)).distinct.pluck(:color))
+          .to eq(["#ff5733"])
+      end
+    end
+
     context "with no recurrences needing generation" do
       it "is successful" do
         result = described_class.result
